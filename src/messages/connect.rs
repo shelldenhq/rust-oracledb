@@ -43,7 +43,13 @@ use crate::write_buffer::WriteBuffer;
 const GSO_DONT_CARE: u16 = 0x0001;
 
 // NSI constants
+// Shellden patch: NSI_NA_SERVICES says the side links native network
+// services (ANO); NSI_NA_NOT_NEEDED in the server's second byte says it
+// needs none of them. Their meaning and the condition below are
+// derived from go-ora (MIT; vendor/README.md).
+const NSI_NA_SERVICES: u8 = 0x01;
 const NSI_DISABLE_NA: u8 = 0x04;
+const NSI_NA_NOT_NEEDED: u8 = 0x08;
 const NSI_NA_REQUIRED: u8 = 0x10;
 const NSI_SUPPORT_SECURITY_RENEG: u8 = 0x80;
 
@@ -61,6 +67,9 @@ pub struct ConnectMessage<'a> {
     pub protocol_flags: u32,
     pub accepted: bool,
     pub tls_renegotiation_needed: bool,
+    // Shellden patch: the server's ACCEPT asks for the native network
+    // services negotiation (nne/).
+    pub nne_wanted: bool,
     pub redirect_data: Option<String>,
     pub redirect_data_len: u16,
 }
@@ -81,6 +90,7 @@ impl ConnectMessage<'_> {
             protocol_flags: 0,
             accepted: false,
             tls_renegotiation_needed: false,
+            nne_wanted: false,
             redirect_data: None,
             redirect_data_len: 0,
         }
@@ -95,11 +105,15 @@ impl ConnectMessage<'_> {
             return Err(Error::server_version_not_supported());
         }
         resp.advance(12)?;
+        // Shellden patch: the native network services flags decide whether
+        // the negotiation follows.
+        let flags0: u8 = resp.read_u8()?;
         let flags1: u8 = resp.read_u8()?;
-        if flags1 & NSI_NA_REQUIRED != 0 {
-            todo!();
-        }
-        resp.advance(9)?;
+        self.nne_wanted = flags0 & NSI_NA_REQUIRED != 0
+            || (flags0 & NSI_NA_SERVICES != 0
+                && flags0 & NSI_DISABLE_NA == 0
+                && flags1 & NSI_NA_NOT_NEEDED == 0);
+        resp.advance(8)?;
         self.sdu = resp.read_u32be()?;
         if self.protocol_version >= constants::PROTOCOL_VERSION_18 {
             resp.advance(5)?;
@@ -163,6 +177,7 @@ impl Message for ConnectMessage<'_> {
     ) -> Result<(), Error> {
         self.accepted = false;
         self.tls_renegotiation_needed = false;
+        self.nne_wanted = false;
         match resp.get_packet_type() {
             constants::PACKET_TYPE_ACCEPT => {
                 self.process_accept_packet(resp)?;
@@ -215,7 +230,14 @@ impl Message for ConnectMessage<'_> {
                 self.sdu.try_into().unwrap()
             }
         };
-        let nsi_flags = NSI_SUPPORT_SECURITY_RENEG | NSI_DISABLE_NA;
+        // Shellden patch: plain TCP offers the native network services
+        // (encryption when the server asks for it); TCPS disables them,
+        // as Oracle does under TLS.
+        let nsi_flags = if self.address.protocol() == "tcps" {
+            NSI_SUPPORT_SECURITY_RENEG | NSI_DISABLE_NA
+        } else {
+            NSI_NA_SERVICES
+        };
         buf.write_u16be(constants::PROTOCOL_VERSION_23);
         buf.write_u16be(constants::PROTOCOL_VERSION_MIN);
         buf.write_u16be(GSO_DONT_CARE);

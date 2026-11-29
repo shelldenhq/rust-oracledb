@@ -257,6 +257,15 @@ impl Connection {
         self.get_impl()?.rollback()
     }
 
+    /// Shellden patch: the algorithms Oracle Net native network
+    /// encryption negotiated on this connection; none when it is off
+    /// (TCPS, or a server that neither requests nor requires it).
+    pub fn native_encryption(
+        &self,
+    ) -> Result<Option<crate::nne::NativeEncryption>, Error> {
+        self.get_impl()?.native_encryption()
+    }
+
     /// Returns the serial number of the connection to the database.
     pub fn serial_num(&self) -> Result<usize, Error> {
         Ok(self.get_impl()?.get_serial_num())

@@ -56,6 +56,7 @@ use crate::config::Address;
 use crate::config::Config;
 use crate::constants;
 use crate::error::Error;
+use crate::nne::{NativeEncryption, Nne};
 use crate::packet::Packet;
 
 enum LowLevelTransport {
@@ -170,6 +171,8 @@ pub(crate) struct Transport {
     op_num: usize,
     // Shellden patch: the peer's `ip:port`, which a db-token's AUTH_HEADER signs.
     peer: String,
+    // Shellden patch: native network encryption, once negotiated.
+    nne: Option<Nne>,
 }
 
 // a custom client certificate resolver is required because the client
@@ -338,6 +341,8 @@ impl Transport {
     ) -> Result<(), Error> {
         stream.set_nodelay(true)?;
         stream.set_read_timeout(None)?;
+        // Shellden patch: a new connection negotiates its own encryption.
+        self.nne = None;
         self.socket_num = get_socket_num(&stream);
         self.peer = stream
             .peer_addr()
@@ -397,6 +402,7 @@ impl Transport {
             print_packets: env::var_os("RSO_DEBUG_PACKETS").is_some(),
             op_num: 0,
             peer: String::new(),
+            nne: None,
         }
     }
 
@@ -411,7 +417,7 @@ impl Transport {
         }
         loop {
             if let Some(packet) = self.extract_packet() {
-                return Ok(packet);
+                return self.open_packet(packet);
             }
             let num_bytes = self.read_packet()?;
             if num_bytes == 0 {
@@ -421,6 +427,26 @@ impl Transport {
             self.residual_bytes += num_bytes;
         }
         Err(Error::dead_connection())
+    }
+
+    /// Shellden patch: decrypts and checks a DATA packet's payload when
+    /// native network encryption is on. A payload of one byte or none
+    /// travels as it is (derived from go-ora (MIT; vendor/README.md)).
+    fn open_packet(&mut self, mut packet: Packet) -> Result<Packet, Error> {
+        if let Some(nne) = self.nne.as_mut()
+            && packet.packet_type == constants::PACKET_TYPE_DATA
+            && packet.buf.len() > 1
+        {
+            match nne.open(&packet.buf) {
+                Ok(buf) => packet.buf = buf,
+                // the streams are out of step: nothing after it reads
+                Err(e) => {
+                    let _ = self.close();
+                    return Err(e);
+                }
+            }
+        }
+        Ok(packet)
     }
 
     pub(crate) fn send_packets(
@@ -434,10 +460,25 @@ impl Transport {
         if packet_type == constants::PACKET_TYPE_DATA {
             header_size += 2;
         }
-        let max_data_size = self.max_packet_size - header_size;
+        // Shellden patch: room for what native network encryption adds.
+        let sealing =
+            packet_type == constants::PACKET_TYPE_DATA && self.nne.is_some();
+        let overhead = match self.nne.as_ref() {
+            Some(nne) if sealing => nne.overhead(),
+            _ => 0,
+        };
+        let max_data_size =
+            self.max_packet_size.saturating_sub(header_size + overhead).max(1);
         loop {
             let packet_data_size = min(max_data_size, data.len());
-            let packet_data = &data[..packet_data_size];
+            let sealed;
+            let packet_data = match self.nne.as_mut() {
+                Some(nne) if sealing => {
+                    sealed = nne.seal(&data[..packet_data_size]);
+                    &sealed[..]
+                }
+                _ => &data[..packet_data_size],
+            };
             data = &data[packet_data_size..];
             let packet_size = packet_data.len() + header_size;
             self.write_buf.clear();
@@ -487,6 +528,35 @@ impl Transport {
             .as_ref()
             .ok_or_else(Error::not_connected)
             .and_then(|t| t.set_read_timeout(duration))
+    }
+
+    /// Shellden patch: native network encryption for every DATA packet
+    /// from now on (none clears it, as a new connection does).
+    pub(crate) fn set_nne(&mut self, nne: Option<Nne>) {
+        self.nne = nne;
+    }
+
+    /// Shellden patch: folds the login's key into native network
+    /// encryption's session key, when it is on.
+    pub(crate) fn fold_nne(&mut self, login_key: &[u8]) -> Result<(), Error> {
+        match self.nne.as_mut() {
+            Some(nne) => nne.fold(login_key),
+            None => Ok(()),
+        }
+    }
+
+    /// Shellden patch: fresh checksum keys after a reset marker.
+    pub(crate) fn restart_nne(&mut self) -> Result<(), Error> {
+        match self.nne.as_mut() {
+            Some(nne) => nne.restart(),
+            None => Ok(()),
+        }
+    }
+
+    /// Shellden patch: the algorithms native network encryption
+    /// negotiated, if it is on.
+    pub(crate) fn native_encryption(&self) -> Option<NativeEncryption> {
+        self.nne.as_ref().map(Nne::algorithms)
     }
 
     /// Indicates that the full packet size should be used for all subsequent

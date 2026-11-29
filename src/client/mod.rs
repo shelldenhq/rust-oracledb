@@ -104,6 +104,8 @@ pub struct Client {
     temp_lobs_to_close: Vec<Vec<u8>>,
     // Shellden patch: the service name a db-token's AUTH_HEADER signs.
     service_name: String,
+    // Shellden patch: the ACCEPT asked for native network encryption.
+    nne_pending: bool,
 }
 
 pub(crate) type ClientRef = std::sync::Arc<std::sync::Mutex<Client>>;
@@ -256,6 +258,12 @@ impl Client {
         loop {
             let packet = self.transport.receive_packet()?;
             if packet.has_reset_marker() {
+                // Shellden patch: native network encryption's checksums
+                // start again from the server's (first) reset marker
+                // (the restart is derived from go-ora (MIT; vendor/README.md)).
+                if !reset_received {
+                    self.transport.restart_nne()?;
+                }
                 reset_received = true;
             } else if reset_received {
                 return Ok(packet);
@@ -708,12 +716,55 @@ impl Client {
             connect_message.protocol_flags,
         );
         self.transport.set_full_packet_size();
+        // Shellden patch: native network encryption (plain TCP only) is
+        // negotiated first thing in phase two, so its failure is returned
+        // as it is instead of trying the next address.
+        self.nne_pending =
+            connect_message.nne_wanted && !self.transport.uses_tls();
+        Ok(())
+    }
+
+    /// Shellden patch: the native network services negotiation (nne/):
+    /// the offer, the server's reply (read whole by its own length; no
+    /// end of response marks it), then the client's Diffie-Hellman key,
+    /// which the server does not answer. These packets carry no
+    /// piggybacks.
+    fn negotiate_nne(&mut self) -> Result<(), Error> {
+        self.transport.send_packets(
+            constants::PACKET_TYPE_DATA,
+            0,
+            0,
+            &crate::nne::offer(),
+        )?;
+        let mut reply = Vec::new();
+        while !crate::nne::reply_complete(&reply)? {
+            let packet = self.transport.receive_packet()?;
+            if packet.packet_type != constants::PACKET_TYPE_DATA {
+                return Err(Error::nne_failed(
+                    "the server answered the negotiation with no data",
+                ));
+            }
+            reply.extend(packet.buf);
+        }
+        let outcome = crate::nne::settle(&reply)?;
+        if let Some(key) = outcome.public_key {
+            self.transport.send_packets(
+                constants::PACKET_TYPE_DATA,
+                0,
+                0,
+                &key,
+            )?;
+        }
+        self.transport.set_nne(outcome.session);
         Ok(())
     }
 
     /// Performs the second phase of connecting to the database. Any errors
     /// that take place during this phase are returned directly to the caller.
     pub(crate) fn connect_phase_two(&mut self) -> Result<DbInfo, Error> {
+        if std::mem::take(&mut self.nne_pending) {
+            self.negotiate_nne()?;
+        }
         // Shellden patch: a db-token leaves only inside verified TLS. The
         // live transport is checked, not the connect string: a redirect in
         // phase one may have moved the connection to a plain tcp address.
@@ -945,7 +996,16 @@ impl Client {
             pool_id,
             temp_lobs_to_close: Vec::new(),
             service_name: String::new(),
+            nne_pending: false,
         }
+    }
+
+    /// Shellden patch: the algorithms native network encryption
+    /// negotiated, if it is on.
+    pub(crate) fn native_encryption(
+        &self,
+    ) -> Option<crate::nne::NativeEncryption> {
+        self.transport.native_encryption()
     }
 
     /// Shellden patch: the service name and the peer's `ip:port` of the
@@ -968,6 +1028,11 @@ impl Client {
     ) -> Result<DbInfo, Error> {
         let db_info = DbInfo::new(self, auth_message);
         self.combo_key = auth_message.take_combo_key();
+        // Shellden patch: once logged in, native network encryption folds
+        // the login's key into its own, as the server does.
+        if let Some(key) = self.combo_key {
+            self.transport.fold_nne(&key)?;
+        }
         let max_open_cursors = db_info.get_max_open_cursors();
         if max_open_cursors < self.statement_cache.max_size() {
             self.statement_cache.resize(max_open_cursors);

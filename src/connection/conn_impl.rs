@@ -303,6 +303,14 @@ impl ConnImpl {
         self.client_ref.lock()?.rollback()
     }
 
+    /// Shellden patch: the algorithms native network encryption
+    /// negotiated, if it is on.
+    pub fn native_encryption(
+        &self,
+    ) -> Result<Option<crate::nne::NativeEncryption>, Error> {
+        Ok(self.client_ref.lock()?.native_encryption())
+    }
+
     /// Sets the call timeout configured on the connection.
     pub fn set_call_timeout(
         &self,

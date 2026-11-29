@@ -73,6 +73,14 @@ pub enum ErrorKind {
     ListenerRefusedConnection(String, String, u16, usize),
     LockPoisoned,
     MissingBindValue(String),
+    // Shellden patch: Oracle Net native network encryption (nne/) did not
+    // come up: the server's negotiation reply is malformed or refused, or
+    // a packet fails its integrity check.
+    NativeNetworkEncryptionFailed(String),
+    // Shellden patch: the server offers native network encryption or
+    // integrity only with algorithms this driver refuses (DES, 3DES, RC4,
+    // MD5).
+    NativeNetworkEncryptionWeak(String),
     NameHasEmbeddedQuotes,
     NoConfigDir,
     NoConnectString,
@@ -357,6 +365,15 @@ impl fmt::Display for Error {
             ErrorKind::NotConnected => {
                 fmt.write_str("not connected to database")?
             }
+            ErrorKind::NativeNetworkEncryptionFailed(why) => write!(
+                fmt,
+                "Oracle Net native network encryption failed: {why}"
+            )?,
+            ErrorKind::NativeNetworkEncryptionWeak(why) => write!(
+                fmt,
+                "the database offers Oracle Net native network encryption \
+                 only with weak algorithms: {why}"
+            )?,
             ErrorKind::NotImplemented(feature) => {
                 write!(fmt, "not implemented: {}", feature)?
             }
@@ -734,6 +751,17 @@ impl Error {
 
     pub(crate) fn no_data_found() -> Error {
         Error::new(ErrorKind::NoDataFound, None)
+    }
+
+    /// Shellden patch: native network encryption did not come up.
+    pub(crate) fn nne_failed(why: impl Into<String>) -> Error {
+        Error::new(ErrorKind::NativeNetworkEncryptionFailed(why.into()), None)
+    }
+
+    /// Shellden patch: the server's native network encryption or
+    /// integrity offer holds only refused (weak) algorithms.
+    pub(crate) fn nne_weak(why: impl Into<String>) -> Error {
+        Error::new(ErrorKind::NativeNetworkEncryptionWeak(why.into()), None)
     }
 
     pub(crate) fn not_connected() -> Error {

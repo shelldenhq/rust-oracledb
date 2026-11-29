@@ -52,6 +52,8 @@ mod json;
 mod lob;
 mod messages;
 mod metadata;
+// Shellden patch: Oracle Net native network encryption.
+mod nne;
 mod ora_type;
 mod ora_version;
 mod packet;
@@ -85,6 +87,8 @@ pub use crate::exec_result::ExecBatchResult;
 pub use crate::exec_result::ExecResult;
 pub use crate::lob::Lob;
 pub use crate::metadata::Metadata;
+// Shellden patch: the algorithms native network encryption negotiated.
+pub use crate::nne::NativeEncryption;
 pub use crate::ora_version::OracleVersion;
 pub use crate::pool::Pool;
 pub use crate::response::DbError;
