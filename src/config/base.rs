@@ -59,6 +59,9 @@ pub struct Config {
     wallet_location: Option<String>,
     wallet_password: Option<SecretValue>,
     transport_connect_timeout: Option<Duration>,
+    // Shellden patch: an OCI IAM db-token and its proof-of-possession key.
+    token: Option<SecretValue>,
+    token_key: Option<SecretValue>,
 }
 
 impl Config {
@@ -88,7 +91,9 @@ impl Config {
 
     /// Validates the configuration.
     pub(crate) fn validate(&self) -> Result<(), Error> {
-        if self.user.is_none() || self.password.is_none() {
+        if self.token.is_some() && self.description_list.is_some() {
+            Ok(())
+        } else if self.user.is_none() || self.password.is_none() {
             Err(Error::no_credentials())
         } else if self.description_list.is_none() {
             Err(Error::no_connect_string())
@@ -261,6 +266,21 @@ impl Config {
         self
     }
 
+    /// Shellden patch: logs in with an OCI IAM db-token instead of a user
+    /// and password (python-oracledb's `access_token` with a private key):
+    /// the key is the PKCS#8 DER of the RSA key whose public half the
+    /// token was issued for; it signs the AUTH_HEADER the server checks.
+    pub fn set_token(mut self, token: &str, key_pkcs8: &[u8]) -> Self {
+        self.token = Some(SecretValue::new(token.as_bytes()));
+        self.token_key = Some(SecretValue::new(key_pkcs8));
+        self
+    }
+
+    /// The db-token and its key, when the login is by token.
+    pub(crate) fn token(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+        Some((self.token.as_ref()?.get_value(), self.token_key.as_ref()?.get_value()))
+    }
+
     /// Sets the user to use when connecting to the database.
     pub fn set_user(mut self, value: &str) -> Self {
         if value.is_empty() {
@@ -337,6 +357,8 @@ impl Default for Config {
             wallet_location: None,
             wallet_password: None,
             transport_connect_timeout: None,
+            token: None,
+            token_key: None,
         }
     }
 }

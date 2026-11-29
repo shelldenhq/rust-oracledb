@@ -88,6 +88,34 @@ pub struct AuthMessage {
     pairs: Vec<Pair>,
     combo_key: Option<[u8; 32]>,
     resend_needed: bool,
+    // Shellden patch: the login is an OCI IAM db-token (one phase only).
+    by_token: bool,
+}
+
+/// Shellden patch: the AUTH_HEADER a db-token login signs, as
+/// python-oracledb's thin driver writes it (`messages/auth.pyx`).
+fn token_header(date: &str, service_name: &str, peer: &str) -> String {
+    format!("date: {date}\n(request-target): {service_name}\nhost: {peer}")
+}
+
+/// Shellden patch: RSASSA-PKCS1-v1_5 SHA-256 of `text`, base64; empty when
+/// the key does not sign (the server then refuses the login).
+fn token_signature(key_pkcs8: &[u8], text: &str) -> String {
+    use base64ct::Encoding;
+    let Ok(key) = ring::rsa::KeyPair::from_pkcs8(key_pkcs8) else {
+        return String::new();
+    };
+    let mut signature = vec![0u8; key.public().modulus_len()];
+    let rng = ring::rand::SystemRandom::new();
+    match key.sign(
+        &ring::signature::RSA_PKCS1_SHA256,
+        &rng,
+        text.as_bytes(),
+        &mut signature,
+    ) {
+        Ok(()) => base64ct::Base64::encode_string(&signature),
+        Err(_) => String::new(),
+    }
 }
 
 impl AuthMessage {
@@ -275,7 +303,10 @@ impl AuthMessage {
     /// Returns the authorization mode to use when performing authentication.
     fn get_auth_mode(&self, client: &Client) -> u32 {
         let mut auth_mode: u32 = 0;
-        if self.get_is_phase_one() {
+        if self.by_token {
+            auth_mode |= constants::TTC_AUTH_MODE_LOGON
+                | constants::TTC_AUTH_MODE_IAM_TOKEN;
+        } else if self.get_is_phase_one() {
             auth_mode |= constants::TTC_AUTH_MODE_LOGON;
         } else {
             auth_mode |= constants::TTC_AUTH_MODE_WITH_PASSWORD;
@@ -313,7 +344,9 @@ impl AuthMessage {
     /// Returns whether phase one authorization is taking place or phase two
     /// authorization. Phase one is only used on logon.
     fn get_is_phase_one(&self) -> bool {
-        self.combo_key.is_none() && self.session_data.is_empty()
+        !self.by_token
+            && self.combo_key.is_none()
+            && self.session_data.is_empty()
     }
 
     /// Returns the TTC meessage type to use when sending the request to the
@@ -337,6 +370,53 @@ impl AuthMessage {
             buf.write_bytes_with_length(value_bytes);
         }
         buf.write_ub4(pair.flags);
+    }
+
+    /// Shellden patch: the pairs of a db-token login, in python-oracledb's
+    /// order: the token, the session's client data, then the header the
+    /// token's key signs.
+    fn token_pairs(&mut self, client: &Client, token: &[u8], key: &[u8]) {
+        self.add_pair("AUTH_TOKEN", &String::from_utf8_lossy(token), 0);
+        self.add_session_pairs(client);
+        let date = chrono::Utc::now()
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string();
+        let (service_name, peer) = client.token_target();
+        let header = token_header(&date, service_name, peer);
+        let signature = token_signature(key, &header);
+        self.add_pair("AUTH_HEADER", &header, 0);
+        self.add_pair("AUTH_SIGNATURE", &signature, 0);
+    }
+
+    /// The session's client data, sent with the login's last phase.
+    fn add_session_pairs(&mut self, client: &Client) {
+        self.add_pair(
+            "SESSION_CLIENT_CHARSET",
+            &constants::CHARSET_ID_UTF8.to_string(),
+            0,
+        );
+        self.add_pair(
+            "SESSION_CLIENT_DRIVER_NAME",
+            client.config().driver_name(),
+            0,
+        );
+        let major = env!("CARGO_PKG_VERSION_MAJOR").parse::<usize>().unwrap();
+        let minor = env!("CARGO_PKG_VERSION_MINOR").parse::<usize>().unwrap();
+        let patch = env!("CARGO_PKG_VERSION_PATCH").parse::<usize>().unwrap();
+        let full_version_num = major << 24 | minor << 20 | patch << 12;
+        self.add_pair(
+            "SESSION_CLIENT_VERSION",
+            &full_version_num.to_string(),
+            0,
+        );
+        self.add_pair(
+            "AUTH_ALTER_SESSION",
+            &self.get_alter_session_statement(),
+            1,
+        );
+        if let Some(cclass) = client.config().cclass() {
+            self.add_pair("AUTH_KPPL_CONN_CLASS", cclass, 0);
+        }
     }
 
     /// Returns the domain of the database.
@@ -448,6 +528,7 @@ impl AuthMessage {
             pairs: Vec::<Pair>::new(),
             combo_key: None,
             resend_needed: false,
+            by_token: false,
         }
     }
 
@@ -481,7 +562,11 @@ impl Message for AuthMessage {
 
     fn pre_process(&mut self, client: &mut Client) {
         self.pairs.clear();
-        if self.get_is_phase_one() {
+        self.by_token = client.config().token().is_some();
+        if let Some((token, key)) = client.config().token() {
+            self.token_pairs(client, &token, &key);
+            self.resend_needed = false;
+        } else if self.get_is_phase_one() {
             self.add_pair("AUTH_TERMINAL", client.config().terminal(), 0);
             self.add_pair("AUTH_PROGRAM_NM", client.config().program(), 0);
             self.add_pair("AUTH_MACHINE", client.config().machine(), 0);
@@ -492,36 +577,7 @@ impl Message for AuthMessage {
             self.encrypt_passwords(client, &combo_key);
         } else {
             self.generate_verifier(client);
-            self.add_pair(
-                "SESSION_CLIENT_CHARSET",
-                &constants::CHARSET_ID_UTF8.to_string(),
-                0,
-            );
-            self.add_pair(
-                "SESSION_CLIENT_DRIVER_NAME",
-                client.config().driver_name(),
-                0,
-            );
-            let major =
-                env!("CARGO_PKG_VERSION_MAJOR").parse::<usize>().unwrap();
-            let minor =
-                env!("CARGO_PKG_VERSION_MINOR").parse::<usize>().unwrap();
-            let patch =
-                env!("CARGO_PKG_VERSION_PATCH").parse::<usize>().unwrap();
-            let full_version_num = major << 24 | minor << 20 | patch << 12;
-            self.add_pair(
-                "SESSION_CLIENT_VERSION",
-                &full_version_num.to_string(),
-                0,
-            );
-            self.add_pair(
-                "AUTH_ALTER_SESSION",
-                &self.get_alter_session_statement(),
-                1,
-            );
-            if let Some(cclass) = client.config().cclass() {
-                self.add_pair("AUTH_KPPL_CONN_CLASS", cclass, 0);
-            }
+            self.add_session_pairs(client);
             self.resend_needed = false;
         }
     }
@@ -532,15 +588,18 @@ impl Message for AuthMessage {
 
     fn serialize(&self, client: &Client, buf: &mut WriteBuffer) {
         buf.write_function_header(client, self.get_ttc_message_type());
-        let user_bytes = client.config().user().unwrap().as_bytes();
-        buf.write_u8(1); // pointer (user)
+        // Shellden patch: a db-token login names no user (the token does).
+        let user_bytes = client.config().user().unwrap_or_default().as_bytes();
+        buf.write_u8(u8::from(!user_bytes.is_empty())); // pointer (user)
         buf.write_ub4(user_bytes.len().try_into().unwrap());
         buf.write_ub4(self.get_auth_mode(client));
         buf.write_u8(1); // pointer (authivl)
         buf.write_ub4(self.pairs.len().try_into().unwrap());
         buf.write_u8(1); // pointer (authovl)
         buf.write_u8(1); // pointer (authovln)
-        buf.write_bytes_with_length(user_bytes);
+        if !user_bytes.is_empty() {
+            buf.write_bytes_with_length(user_bytes);
+        }
         for pair in self.pairs.iter() {
             self.write_pair(buf, pair);
         }

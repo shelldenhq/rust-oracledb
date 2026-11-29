@@ -102,6 +102,8 @@ pub struct Client {
     last_warning: Option<String>,
     security_context: Option<EndUserSecurityContext>,
     temp_lobs_to_close: Vec<Vec<u8>>,
+    // Shellden patch: the service name a db-token's AUTH_HEADER signs.
+    service_name: String,
 }
 
 pub(crate) type ClientRef = std::sync::Arc<std::sync::Mutex<Client>>;
@@ -661,6 +663,7 @@ impl Client {
                 TcpStream::connect(sock_addr)?
             };
         self.transport.connect(stream, address, &self.config)?;
+        self.service_name = description.service_name().to_string();
         self.transport.set_max_packet_size(description.sdu() as usize);
         let mut address = address.clone();
         let mut connect_data = connect_data.to_string();
@@ -711,6 +714,12 @@ impl Client {
     /// Performs the second phase of connecting to the database. Any errors
     /// that take place during this phase are returned directly to the caller.
     pub(crate) fn connect_phase_two(&mut self) -> Result<DbInfo, Error> {
+        // Shellden patch: a db-token leaves only inside verified TLS. The
+        // live transport is checked, not the connect string: a redirect in
+        // phase one may have moved the connection to a plain tcp address.
+        if self.config.token().is_some() && !self.transport.verified_tls()? {
+            return Err(Error::iam_token_requires_tcps());
+        }
         // if fast authentication is possible, use it
         if self.caps.supports_fast_auth() {
             let mut fast_auth_message = FastAuthMessage::new();
@@ -718,7 +727,10 @@ impl Client {
                 constants::FAST_AUTH_TTC_FIELD_VERSION;
             self.process_message(&mut fast_auth_message)?;
             let auth_message = fast_auth_message.auth_message();
-            self.process_message(auth_message)?;
+            // Shellden patch: a db-token logs in in one phase, done above.
+            if self.config.token().is_none() {
+                self.process_message(auth_message)?;
+            }
             self.post_connect(auth_message)
 
         // otherwise, do the normal authentication; disable end of response
@@ -932,7 +944,14 @@ impl Client {
             transaction_in_progress: false,
             pool_id,
             temp_lobs_to_close: Vec::new(),
+            service_name: String::new(),
         }
+    }
+
+    /// Shellden patch: the service name and the peer's `ip:port` of the
+    /// connection, which a db-token's AUTH_HEADER signs.
+    pub(crate) fn token_target(&self) -> (&str, &str) {
+        (&self.service_name, self.transport.peer())
     }
 
     /// Commits any pending transaction.

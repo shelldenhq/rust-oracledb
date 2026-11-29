@@ -50,6 +50,8 @@ pub enum ErrorKind {
     DeadConnection,
     DifferentTypes(&'static DbType, &'static DbType),
     EndUserSecurityContextRequiresTcps,
+    // Shellden patch: a db-token login over a transport without verified TLS.
+    IamTokenRequiresTcps,
     IfileCycleDetected(String, String),
     IntegerTooLarge(usize, usize),
     InvalidBindName(String),
@@ -231,6 +233,10 @@ impl fmt::Display for Error {
             }
             ErrorKind::EndUserSecurityContextRequiresTcps => fmt.write_str(
                 "end_user_security_context requires use of the tcps protocol",
+            )?,
+            ErrorKind::IamTokenRequiresTcps => fmt.write_str(
+                "an IAM database token is only sent over tcps with a verified \
+                 server certificate",
             )?,
             ErrorKind::IfileCycleDetected(
                 including_file_name,
@@ -548,6 +554,12 @@ impl Error {
     /// connection.
     pub(crate) fn end_user_security_context_requires_tcps() -> Error {
         Error::new(ErrorKind::EndUserSecurityContextRequiresTcps, None)
+    }
+
+    /// Shellden patch: creates an error for a db-token login over a
+    /// transport that is not TLS with a verified server certificate.
+    pub(crate) fn iam_token_requires_tcps() -> Error {
+        Error::new(ErrorKind::IamTokenRequiresTcps, None)
     }
 
     pub(crate) fn ifile_cycle_detected(

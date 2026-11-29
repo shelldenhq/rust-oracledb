@@ -168,6 +168,8 @@ pub(crate) struct Transport {
     full_packet_size: bool,
     print_packets: bool,
     op_num: usize,
+    // Shellden patch: the peer's `ip:port`, which a db-token's AUTH_HEADER signs.
+    peer: String,
 }
 
 // a custom client certificate resolver is required because the client
@@ -337,11 +339,21 @@ impl Transport {
         stream.set_nodelay(true)?;
         stream.set_read_timeout(None)?;
         self.socket_num = get_socket_num(&stream);
+        self.peer = stream
+            .peer_addr()
+            .map(|a| format!("{}:{}", a.ip(), a.port()))
+            .unwrap_or_default();
         self.low_level_transport = Some(LowLevelTransport::Tcp(stream));
         if address.protocol() == "tcps" {
             self.negotiate_tls(address.host(), config)?;
         }
         Ok(())
+    }
+
+    /// Shellden patch: the peer's `ip:port`, as python-oracledb's
+    /// `get_host_info` gives it.
+    pub(crate) fn peer(&self) -> &str {
+        &self.peer
     }
 
     /// Returns the read timeout associated with the transport.
@@ -384,6 +396,7 @@ impl Transport {
             full_packet_size: false,
             print_packets: env::var_os("RSO_DEBUG_PACKETS").is_some(),
             op_num: 0,
+            peer: String::new(),
         }
     }
 
@@ -485,6 +498,24 @@ impl Transport {
     /// Returns whether this transport is currently wrapped in TLS.
     pub(crate) fn uses_tls(&self) -> bool {
         matches!(self.low_level_transport, Some(LowLevelTransport::Tls(_)))
+    }
+
+    /// Shellden patch: whether the transport is TLS whose handshake is done
+    /// and whose server presented a certificate. A pending handshake (after
+    /// a TLS renegotiation) is completed first. The verifier is always the
+    /// webpki one built in `get_tls_config` (this crate has no mode that
+    /// skips it), so a finished handshake means a verified certificate.
+    pub(crate) fn verified_tls(&mut self) -> Result<bool, Error> {
+        match self.low_level_transport.as_mut() {
+            Some(LowLevelTransport::Tls(s)) => {
+                while s.conn.is_handshaking() {
+                    s.conn.complete_io(&mut s.sock)?;
+                }
+                Ok(s.conn.peer_certificates().is_some_and(|c| !c.is_empty()))
+            }
+            Some(LowLevelTransport::Tcp(_)) => Ok(false),
+            None => Err(Error::not_connected()),
+        }
     }
 }
 
